@@ -4,12 +4,22 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 type VaultEnv = Record<string, string>;
+type ProjectStatus = {
+  service: string;
+  project: string;
+  status: 'pending_confirmation' | 'active' | 'disabled';
+  active: boolean;
+  confirmed: boolean;
+  confirmedAt: string | null;
+  message: string;
+};
 type GatewayResult =
-  | { status: 200; env: VaultEnv }
+  | { status: 200; env: VaultEnv; projectStatus: ProjectStatus }
   | { status: 401 | 403 | 404 | 502; error: string };
 
 interface CacheEntry {
   env: VaultEnv;
+  projectStatus: ProjectStatus;
   expiresAt: number;
 }
 
@@ -32,6 +42,18 @@ function isVaultEnv(value: unknown): value is VaultEnv {
   );
 }
 
+function isProjectStatus(value: unknown): value is ProjectStatus {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const status = value as Partial<ProjectStatus>;
+  return status.service === 'Dulpansr Environment Vault'
+    && typeof status.project === 'string'
+    && ['pending_confirmation', 'active', 'disabled'].includes(status.status ?? '')
+    && typeof status.active === 'boolean'
+    && typeof status.confirmed === 'boolean'
+    && (status.confirmedAt === null || typeof status.confirmedAt === 'string')
+    && typeof status.message === 'string';
+}
+
 async function digest(value: string) {
   const bytes = await globalThis.crypto.subtle.digest(
     'SHA-256',
@@ -49,6 +71,37 @@ function getCacheTtl() {
     throw new Error('VAULT_CACHE_TTL_MS must be an integer from 15000 to 30000.');
   }
   return ttl;
+}
+
+async function fetchProjectStatus(
+  idSlug: string,
+  apiUrl: string,
+  gatewaySecret: string,
+): Promise<{ status: 200; projectStatus: ProjectStatus } | { status: 404 | 502; error: string }> {
+  let upstream: Response;
+  try {
+    upstream = await fetch(`${apiUrl.replace(/\/+$/, '')}/${encodeURIComponent(idSlug)}`, {
+      headers: { Authorization: `Bearer ${gatewaySecret}` },
+      cache: 'no-store',
+      signal: AbortSignal.timeout(5000),
+    });
+  } catch {
+    return { status: 502, error: 'Master vault is unavailable.' };
+  }
+
+  if (upstream.status === 404) return { status: 404, error: 'Project not found.' };
+  if (!upstream.ok) return { status: 502, error: 'Master vault returned an unexpected response.' };
+
+  let body: unknown;
+  try {
+    body = await upstream.json();
+  } catch {
+    return { status: 502, error: 'Master vault returned an invalid response.' };
+  }
+  if (!isProjectStatus(body)) {
+    return { status: 502, error: 'Master vault returned an invalid project status.' };
+  }
+  return { status: 200, projectStatus: body };
 }
 
 async function fetchVaultEnv(
@@ -90,10 +143,13 @@ async function fetchVaultEnv(
   const env = body && typeof body === 'object' && 'env' in body
     ? body.env
     : null;
-  if (!isVaultEnv(env)) {
+  const projectStatus = body && typeof body === 'object' && 'projectStatus' in body
+    ? body.projectStatus
+    : null;
+  if (!isVaultEnv(env) || !isProjectStatus(projectStatus)) {
     return { status: 502, error: 'Master vault returned an invalid environment object.' };
   }
-  return { status: 200, env };
+  return { status: 200, env, projectStatus };
 }
 
 export async function GET(
@@ -105,15 +161,21 @@ export async function GET(
     return json({ error: 'Invalid project identifier.' }, 400);
   }
 
-  const vaultKey = request.headers.get('x-env-vault-key') ?? '';
-  if (vaultKey.length < 32 || vaultKey.length > 512) {
-    return json({ error: 'Unauthorized.' }, 401);
-  }
-
   const apiUrl = process.env.MASTER_VAULT_API_URL;
   const gatewaySecret = process.env.GATEWAY_INTERNAL_SECRET;
   if (!apiUrl || !gatewaySecret) {
     return json({ error: 'Gateway is not configured.' }, 503);
+  }
+
+  if (!request.headers.has('x-env-vault-key')) {
+    const result = await fetchProjectStatus(idSlug, apiUrl, gatewaySecret);
+    if (result.status !== 200) return json({ error: result.error }, result.status);
+    return json(result.projectStatus);
+  }
+
+  const vaultKey = request.headers.get('x-env-vault-key') ?? '';
+  if (vaultKey.length < 32 || vaultKey.length > 512) {
+    return json({ error: 'Unauthorized.' }, 401);
   }
 
   let ttl: number;
@@ -126,7 +188,7 @@ export async function GET(
   const cacheKey = `${idSlug}:${await digest(vaultKey)}`;
   const cached = responseCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
-    return json({ env: cached.env });
+    return json({ env: cached.env, projectStatus: cached.projectStatus });
   }
   if (cached) responseCache.delete(cacheKey);
 
@@ -154,6 +216,10 @@ export async function GET(
     const oldestCacheKey = responseCache.keys().next().value;
     if (oldestCacheKey) responseCache.delete(oldestCacheKey);
   }
-  responseCache.set(cacheKey, { env: result.env, expiresAt: Date.now() + ttl });
-  return json({ env: result.env });
+  responseCache.set(cacheKey, {
+    env: result.env,
+    projectStatus: result.projectStatus,
+    expiresAt: Date.now() + ttl,
+  });
+  return json({ env: result.env, projectStatus: result.projectStatus });
 }

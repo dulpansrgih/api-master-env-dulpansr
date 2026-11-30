@@ -1,7 +1,21 @@
 # Project AA: Environment Vault Gateway
 
-This Next.js App Router project exposes only `GET /v1/[idSlug]`. The root path
-returns JSON 404; there are no public pages.
+This Next.js App Router project exposes API routes only; there are no public
+pages. The root path returns a small JSON service status. `GET /v1/[idSlug]`
+without a key returns safe deployment-status metadata, while a request with a
+valid `x-env-vault-key` returns the environment and confirmation status.
+
+The public status values are:
+
+- `pending_confirmation`: the project exists and is enabled, but no consumer
+  has yet made a valid authenticated request.
+- `active`: an authenticated consumer request has confirmed the deployment.
+- `disabled`: the project was disabled by the administrator.
+
+Status responses contain no environment values or keys. Project existence and
+deployment state are visible to anyone who knows the slug. The first valid
+consumer request marks the project confirmed; rotating its key clears that
+confirmation until the redeployed consumer calls again.
 
 ## Configuration
 
