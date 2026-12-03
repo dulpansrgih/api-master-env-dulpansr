@@ -13,12 +13,16 @@ type ProjectStatus = {
   confirmedAt: string | null;
   message: string;
 };
+type DomainConfig = {
+  appOrigin: string;
+};
 type GatewayResult =
-  | { status: 200; env: VaultEnv; projectStatus: ProjectStatus }
+  | { status: 200; env: VaultEnv; domainConfig: DomainConfig; projectStatus: ProjectStatus }
   | { status: 401 | 403 | 404 | 502; error: string };
 
 interface CacheEntry {
   env: VaultEnv;
+  domainConfig: DomainConfig;
   projectStatus: ProjectStatus;
   expiresAt: number;
 }
@@ -52,6 +56,32 @@ function isProjectStatus(value: unknown): value is ProjectStatus {
     && typeof status.confirmed === 'boolean'
     && (status.confirmedAt === null || typeof status.confirmedAt === 'string')
     && typeof status.message === 'string';
+}
+
+function isDomainConfig(value: unknown): value is DomainConfig {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const appOrigin = (value as Partial<DomainConfig>).appOrigin;
+  if (typeof appOrigin !== 'string') return false;
+
+  try {
+    const url = new URL(appOrigin);
+    if (
+      url.origin !== appOrigin
+      || url.username
+      || url.password
+      || url.pathname !== '/'
+      || url.search
+      || url.hash
+    ) return false;
+    if (process.env.NODE_ENV === 'production') {
+      return url.protocol === 'https:' && !url.port;
+    }
+    return url.protocol === 'http:'
+      && ['localhost', '127.0.0.1'].includes(url.hostname)
+      && Boolean(url.port);
+  } catch {
+    return false;
+  }
 }
 
 async function digest(value: string) {
@@ -146,10 +176,13 @@ async function fetchVaultEnv(
   const projectStatus = body && typeof body === 'object' && 'projectStatus' in body
     ? body.projectStatus
     : null;
-  if (!isVaultEnv(env) || !isProjectStatus(projectStatus)) {
+  const domainConfig = body && typeof body === 'object' && 'domainConfig' in body
+    ? body.domainConfig
+    : null;
+  if (!isVaultEnv(env) || !isDomainConfig(domainConfig) || !isProjectStatus(projectStatus)) {
     return { status: 502, error: 'Master vault returned an invalid environment object.' };
   }
-  return { status: 200, env, projectStatus };
+  return { status: 200, env, domainConfig, projectStatus };
 }
 
 export async function GET(
@@ -188,7 +221,11 @@ export async function GET(
   const cacheKey = `${idSlug}:${await digest(vaultKey)}`;
   const cached = responseCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
-    return json({ env: cached.env, projectStatus: cached.projectStatus });
+    return json({
+      env: cached.env,
+      domainConfig: cached.domainConfig,
+      projectStatus: cached.projectStatus,
+    });
   }
   if (cached) responseCache.delete(cacheKey);
 
@@ -218,8 +255,13 @@ export async function GET(
   }
   responseCache.set(cacheKey, {
     env: result.env,
+    domainConfig: result.domainConfig,
     projectStatus: result.projectStatus,
     expiresAt: Date.now() + ttl,
   });
-  return json({ env: result.env, projectStatus: result.projectStatus });
+  return json({
+    env: result.env,
+    domainConfig: result.domainConfig,
+    projectStatus: result.projectStatus,
+  });
 }
